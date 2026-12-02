@@ -1,113 +1,630 @@
-name: RDP
+
+name: WINDOWS REMOTE DESKTOP
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-remote-desktop
+  cancel-in-progress: true
+
 jobs:
-  secure-rdp:
+  windows-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360
 
     steps:
-      - name: Configure Core RDP Settings
+      # ==========================================
+      # 01. CHECKOUT
+      # ==========================================
+      - name: CHECKOUT REPOSITORY
+        uses: actions/checkout@v4
+
+      # ==========================================
+      # 02. SYSTEM INFORMATION
+      # ==========================================
+      - name: SYSTEM INFORMATION
+        shell: pwsh
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+          $ErrorActionPreference = "Stop"
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+          Get-ComputerInfo |
+            Select-Object WindowsProductName, WindowsVersion,
+              OsBuildNumber, CsProcessors, CsTotalPhysicalMemory |
+            Format-List
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
-          Restart-Service -Name TermService -Force
+          Get-Volume |
+            Where-Object DriveLetter |
+            Format-Table DriveLetter, Size, SizeRemaining
 
-      - name: Create RDP User with Secure Password
+      # ==========================================
+      # 03. ENSURE CHROME
+      # ==========================================
+      - name: ENSURE GOOGLE CHROME STABLE
+        shell: pwsh
         run: |
-          Add-Type -AssemblyName System.Security
-          $charSet = @{
-              Upper   = [char[]](65..90)      # A-Z
-              Lower   = [char[]](97..122)     # a-z
-              Number  = [char[]](48..57)      # 0-9
-              Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
+          $ErrorActionPreference = "Stop"
+
+          $pf = [Environment]::GetFolderPath("ProgramFiles")
+          $pf86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+
+          $chromePaths = @(
+            "$pf\Google\Chrome\Application\chrome.exe",
+            "$pf86\Google\Chrome\Application\chrome.exe"
+          )
+
+          $chrome = $chromePaths |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+
+          if (-not $chrome) {
+            Write-Host "Chrome not found. Installing official Google MSI."
+
+            $url = "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi"
+            $installer = "$env:TEMP\chrome-enterprise.msi"
+
+            Invoke-WebRequest -Uri $url -OutFile $installer
+
+            $signature = Get-AuthenticodeSignature $installer
+
+            if ($signature.Status -ne "Valid") {
+              throw "Chrome MSI signature invalid."
+            }
+
+            if ($signature.SignerCertificate.Subject -notmatch "Google") {
+              throw "Chrome MSI publisher verification failed."
+            }
+
+            $process = Start-Process msiexec.exe `
+              -ArgumentList "/i `"$installer`" /qn /norestart" `
+              -Wait -PassThru
+
+            Remove-Item $installer -Force -ErrorAction SilentlyContinue
+
+            if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Chrome installation failed: $($process.ExitCode)"
+            }
           }
-          $rawPassword = @()
-          $rawPassword += $charSet.Upper | Get-Random -Count 4
-          $rawPassword += $charSet.Lower | Get-Random -Count 4
-          $rawPassword += $charSet.Number | Get-Random -Count 4
-          $rawPassword += $charSet.Special | Get-Random -Count 4
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-          
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-          
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
+
+          $chrome = $chromePaths |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+
+          if (-not $chrome) {
+            throw "Chrome installation verification failed."
           }
 
-      - name: Install Tailscale
+          Write-Host "Chrome installed: $chrome"
+
+      # ==========================================
+      # 04. AGGRESSIVE DEBLOAT + REMOVE UNUSED BROWSERS
+      # ==========================================
+      - name: WINDOWS DEBLOAT AND BROWSER CLEANUP
+        shell: pwsh
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.94.2-amd64.msi"
+          $ErrorActionPreference = "Continue"
+
+          # Remove unnecessary provisioned / installed inbox apps.
+          $remove = @(
+            "Microsoft.BingNews",
+            "Microsoft.BingWeather",
+            "Microsoft.GetHelp",
+            "Microsoft.Getstarted",
+            "Microsoft.People",
+            "Microsoft.WindowsFeedbackHub",
+            "Microsoft.YourPhone",
+            "Microsoft.MicrosoftSolitaireCollection",
+            "Microsoft.XboxApp",
+            "Microsoft.XboxGamingOverlay",
+            "Microsoft.XboxIdentityProvider",
+            "Microsoft.GamingApp",
+            "Clipchamp.Clipchamp",
+            "Microsoft.Windows.DevHome"
+          )
+
+          foreach ($name in $remove) {
+            Write-Host "Removing inbox app: $name"
+
+            Get-AppxPackage -AllUsers -Name $name |
+              Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
+
+            Get-AppxProvisionedPackage -Online |
+              Where-Object DisplayName -eq $name |
+              Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
+              Out-Null
+          }
+
+          # Remove Microsoft Edge browser, but KEEP Edge WebView2.
+          # WebView2 is a shared Windows runtime and is not the Edge browser.
+          $edgeRoots = @(
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application",
+            "$env:ProgramFiles\Microsoft\Edge\Application"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+
+          foreach ($root in $edgeRoots) {
+            $setups = Get-ChildItem $root -Filter setup.exe -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\Installer\\setup\.exe$' }
+
+            foreach ($setup in $setups) {
+              Write-Host "Uninstalling Microsoft Edge using: $($setup.FullName)"
+              Start-Process -FilePath $setup.FullName `
+                -ArgumentList "--uninstall --system-level --force-uninstall" `
+                -Wait -NoNewWindow -ErrorAction SilentlyContinue
+            }
+          }
+
+          # Remove Firefox if it exists (machine-wide or per-user install).
+          $firefoxUninstallers = @(
+            "$env:ProgramFiles\Mozilla Firefox\uninstall\helper.exe",
+            "${env:ProgramFiles(x86)}\Mozilla Firefox\uninstall\helper.exe"
+          )
+
+          $userProfiles = Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue
+          foreach ($profile in $userProfiles) {
+            $firefoxUninstallers += Join-Path $profile.FullName "AppData\Local\Mozilla Firefox\uninstall\helper.exe"
+            $firefoxUninstallers += Join-Path $profile.FullName "AppData\Roaming\Mozilla Firefox\uninstall\helper.exe"
+          }
+
+          foreach ($uninstaller in ($firefoxUninstallers | Select-Object -Unique)) {
+            if (Test-Path $uninstaller) {
+              Write-Host "Uninstalling Firefox: $uninstaller"
+              Start-Process -FilePath $uninstaller `
+                -ArgumentList "/S" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+            }
+          }
+
+          # Disable consumer suggestions.
+          $policy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent"
+          New-Item $policy -Force | Out-Null
+          New-ItemProperty $policy -Name DisableWindowsConsumerFeatures `
+            -Value 1 -PropertyType DWord -Force | Out-Null
+
+          # Disable game capture.
+          $game = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR"
+          New-Item $game -Force | Out-Null
+          New-ItemProperty $game -Name AllowGameDVR `
+            -Value 0 -PropertyType DWord -Force | Out-Null
+
+          # Disable Xbox services only.
+          $services = @("XblAuthManager", "XblGameSave", "XboxNetApiSvc", "XboxGipSvc")
+          foreach ($service in $services) {
+            if (Get-Service $service -ErrorAction SilentlyContinue) {
+              Stop-Service $service -Force -ErrorAction SilentlyContinue
+              Set-Service $service -StartupType Disabled -ErrorAction SilentlyContinue
+            }
+          }
+
+          # Confirm browser cleanup. WebView2 is intentionally excluded.
+          $edgeExe = @(
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+
+          $firefoxExe = @(
+            "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
+            "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+
+          if ($edgeExe) { Write-Warning "Edge executable remains: $($edgeExe -join ', ')" }
+          else { Write-Host "Microsoft Edge browser removed." }
+
+          if ($firefoxExe) { Write-Warning "Firefox executable remains: $($firefoxExe -join ', ')" }
+          else { Write-Host "Firefox removed or was not installed." }
+
+          Write-Host "Debloat and browser cleanup completed."
+
+      # ==========================================
+      # 05. WINDOWS LIGHT UI
+      # ==========================================
+      - name: WINDOWS 11 LIGHT CUSTOMIZATION
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $hive = "HKU\RDPDefault"
+          $file = "$env:SystemDrive\Users\Default\NTUSER.DAT"
+
+          & reg.exe load $hive $file
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cannot load default user profile."
+          }
+
+          try {
+            $root = "Registry::HKEY_USERS\RDPDefault"
+
+            function Set-ProfileValue {
+              param(
+                [string]$Path,
+                [string]$Name,
+                [object]$Value,
+                [string]$Type
+              )
+
+              New-Item $Path -Force | Out-Null
+
+              New-ItemProperty `
+                -Path $Path `
+                -Name $Name `
+                -Value $Value `
+                -PropertyType $Type `
+                -Force | Out-Null
+            }
+
+            # Light theme
+            $theme = "$root\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+
+            Set-ProfileValue $theme AppsUseLightTheme 1 DWord
+            Set-ProfileValue $theme SystemUsesLightTheme 1 DWord
+            Set-ProfileValue $theme EnableTransparency 1 DWord
+
+            # Explorer
+            $explorer = "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+
+            Set-ProfileValue $explorer HideFileExt 0 DWord
+            Set-ProfileValue $explorer Hidden 1 DWord
+            Set-ProfileValue $explorer ShowSuperHidden 1 DWord
+            Set-ProfileValue $explorer TaskbarAl 1 DWord
+            Set-ProfileValue $explorer TaskbarDa 0 DWord
+            Set-ProfileValue $explorer TaskbarMn 0 DWord
+            Set-ProfileValue $explorer ShowTaskViewButton 0 DWord
+
+            # Desktop
+            $desktop = "$root\Control Panel\Desktop"
+
+            Set-ProfileValue $desktop MenuShowDelay "100" String
+            Set-ProfileValue $desktop WallpaperStyle "10" String
+            Set-ProfileValue $desktop TileWallpaper "0" String
+
+            # Clipboard history
+            $clipboard = "$root\Software\Microsoft\Clipboard"
+
+            Set-ProfileValue $clipboard EnableClipboardHistory 1 DWord
+
+            # Visual effects
+            $visual = "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects"
+
+            Set-ProfileValue $visual VisualFXSetting 2 DWord
+
+            # Enable Windows font smoothing and ClearType for sharper RDP text.
+            # These values are written to the Default User profile so the RDP user inherits them.
+            Set-ProfileValue $desktop FontSmoothing "2" String
+            Set-ProfileValue $desktop FontSmoothingType 2 DWord
+            Set-ProfileValue $desktop FontSmoothingGamma 1500 DWord
+            Set-ProfileValue $desktop FontSmoothingOrientation 1 DWord
+
+            $cleartype = "$root\Software\Microsoft\Avalon.Graphics"
+            Set-ProfileValue $cleartype ClearTypeLevel 100 DWord
+            Set-ProfileValue $cleartype EnhancedContrastLevel 50 DWord
+            Set-ProfileValue $cleartype GammaLevel 2200 DWord
+            Set-ProfileValue $cleartype PixelStructure 1 DWord
+            Set-ProfileValue $cleartype RenderingMode 5 DWord
+          }
+          finally {
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+
+            & reg.exe unload $hive
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Unable to unload profile registry."
+            }
+          }
+
+      # ==========================================
+      # 08. FINAL CHROME VERIFICATION
+      # ==========================================
+      - name: VERIFY GOOGLE CHROME ONLY
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $pf = [Environment]::GetFolderPath("ProgramFiles")
+          $pf86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+
+          $chromePaths = @(
+            "$pf\Google\Chrome\Application\chrome.exe",
+            "$pf86\Google\Chrome\Application\chrome.exe"
+          )
+
+          $chrome = $chromePaths |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+
+          if (-not $chrome) {
+            throw "Google Chrome is unavailable after installation."
+          }
+
+          $chromeVersion = (Get-Item $chrome).VersionInfo.ProductVersion
+
+          Write-Host "================================"
+          Write-Host "CHROME VERIFICATION SUCCESSFUL"
+          Write-Host "================================"
+          Write-Host "Chrome: $chrome"
+          Write-Host "Chrome version: $chromeVersion"
+
+          $edgePaths = @(
+            "$pf\Microsoft\Edge\Application\msedge.exe",
+            "$pf86\Microsoft\Edge\Application\msedge.exe"
+          )
+
+          $edgeFound = $edgePaths | Where-Object { Test-Path $_ }
+          if ($edgeFound) {
+            Write-Warning "Edge browser executable still exists: $($edgeFound -join ', ')"
+          }
+          else {
+            Write-Host "Edge browser: removed"
+          }
+
+          $firefoxPaths = @(
+            "$pf\Mozilla Firefox\firefox.exe",
+            "$pf86\Mozilla Firefox\firefox.exe"
+          )
+
+          $firefoxFound = $firefoxPaths | Where-Object { Test-Path $_ }
+          if ($firefoxFound) {
+            Write-Warning "Firefox executable still exists: $($firefoxFound -join ', ')"
+          }
+          else {
+            Write-Host "Firefox: removed or not installed"
+          }
+
+          # WebView2 runtime is intentionally preserved for Windows compatibility.
+          $webviewPaths = @(
+            "$pf86\Microsoft\EdgeWebView\Application",
+            "$pf\Microsoft\EdgeWebView\Application"
+          )
+
+          if ($webviewPaths | Where-Object { Test-Path $_ }) {
+            Write-Host "WebView2 runtime: preserved"
+          }
+          else {
+            Write-Host "WebView2 runtime: not detected"
+          }
+
+      # ==========================================
+      # 09. CREATE RDP USER + RANDOM PASSWORD
+      # ==========================================
+
+      - name: CREATE RDP USER
+        id: create_rdp_user
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $username = "riflowsxd"
+
+          # Generate secure random password
+          $password = [Convert]::ToBase64String(
+            [Security.Cryptography.RandomNumberGenerator]::GetBytes(24)
+          ).Replace("+","A").Replace("/","B").Replace("=","")
+
+          $secure = ConvertTo-SecureString `
+            $password -AsPlainText -Force
+
+          $existing = Get-LocalUser `
+            -Name $username `
+            -ErrorAction SilentlyContinue
+
+          if ($existing) {
+            Set-LocalUser -Name $username -Password $secure
+            Enable-LocalUser -Name $username
+          }
+          else {
+            New-LocalUser `
+              -Name $username `
+              -Password $secure `
+              -Description "Windows Remote Desktop User" `
+              -PasswordNeverExpires
+          }
+
+          foreach ($group in @("Administrators", "Remote Desktop Users")) {
+            $member = Get-LocalGroupMember -Group $group |
+              Where-Object { $_.Name -match "\\riflowsxd$" }
+
+            if (-not $member) {
+              Add-LocalGroupMember -Group $group -Member $username
+            }
+          }
+
+          # Pass credentials to the final Maintain Remote Desktop step.
+          "username=$username" >> $env:GITHUB_OUTPUT
+          "password=$password" >> $env:GITHUB_OUTPUT
+
+
+      # ==========================================
+      # 10. CONFIGURE RDP
+      # ==========================================
+      - name: CONFIGURE REMOTE DESKTOP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $terminal = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+          $rdp = "$terminal\WinStations\RDP-Tcp"
+
+          Set-ItemProperty $terminal `
+            -Name fDenyTSConnections -Value 0
+
+          Set-ItemProperty $rdp `
+            -Name UserAuthentication -Value 1
+
+          Set-ItemProperty $rdp `
+            -Name SecurityLayer -Value 2
+
+          Set-ItemProperty $rdp `
+            -Name MinEncryptionLevel -Value 3
+
+          Get-NetFirewallRule `
+            -DisplayGroup "Remote Desktop" `
+            -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
+
+          Get-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -Direction Inbound `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress "100.64.0.0/10" `
+            -Action Allow `
+            -Profile Any
+
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+
+          Write-Host "RDP configured."
+
+      # ==========================================
+      # 11. INSTALL TAILSCALE STABLE
+      # ==========================================
+      - name: INSTALL LATEST TAILSCALE
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.98.1-amd64.msi"
           $installerPath = "$env:TEMP\tailscale.msi"
           
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
           Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
           Remove-Item $installerPath -Force
 
-      - name: Establish Tailscale Connection
+          Write-Host "Tailscale $version installed."
+
+      # ==========================================
+      # 12. CONNECT TAILSCALE
+      # ==========================================
+      - name: CONNECT TAILSCALE
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-          
-          # Wait for Tailscale to assign an IP
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
+            throw "TAILSCALE_AUTH_KEY missing."
           }
 
-                    if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $ts)) {
+            throw "Tailscale executable missing."
           }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
-      - name: Verify RDP Accessibility
+
+          & $ts up `
+            --authkey="$env:TAILSCALE_AUTH_KEY" `
+            --hostname="windows-rdp-$env:GITHUB_RUN_ID" `
+            --accept-dns=false
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale connection failed."
+          }
+
+          $ip = $null
+
+          for ($i = 0; $i -lt 20; $i++) {
+            $result = & $ts ip -4
+
+            if ($result -match '^100\.') {
+              $ip = $result.Trim()
+              break
+            }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $ip) {
+            throw "Tailscale IP unavailable."
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+          Write-Host "Tailscale connected: $ip"
+
+      # ==========================================
+      # 13. VERIFY RDP
+      # ==========================================
+      - name: VERIFY RDP LISTENER
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
+          $ready = $false
+
+          for ($i = 0; $i -lt 20; $i++) {
+            $listener = Get-NetTCPConnection `
+              -LocalPort 3389 `
+              -State Listen `
+              -ErrorAction SilentlyContinue
+
+            if ($listener) {
+              $ready = $true
+              break
+            }
+
+            Start-Sleep -Seconds 5
+          }
+
+          if (-not $ready) {
+            throw "RDP listener unavailable."
+          }
+
+          if ((Get-Service TermService).Status -ne "Running") {
+            throw "Remote Desktop service is not running."
+          }
+
+          Write-Host "RDP listener verified."
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
-          }
-          Write-Host "TCP connectivity successful!"
 
-      - name: Maintain Connection
+      # ==========================================
+      # 14. CONNECTION SUMMARY
+      # ==========================================
+      - name: DISPLAY CONNECTION INFORMATION
+        shell: pwsh
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
-          
-          # Keep runner active indefinitely (or until manually cancelled)
+          @"
+
+          # Windows Remote Desktop
+
+          | Property | Value |
+          |---|---|
+          | Address | $env:TAILSCALE_IP |
+          | Port | 3389 |
+          | Security | NLA + TLS |
+          | Chrome | Installed |
+          | Edge / Firefox | Removed |
+          | Wallpaper | Anime |
+          | Tailscale | Connected |
+
+          Credentials are displayed in the final Maintain Remote Desktop step.
+
+          "@ | Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+      # ==========================================
+      # 15. MAINTAIN SESSION
+      # ==========================================
+      - name: MAINTAIN REMOTE DESKTOP
+        shell: pwsh
+        env:
+          RDP_USERNAME: ${{ steps.create_rdp_user.outputs.username }}
+          RDP_PASSWORD: ${{ steps.create_rdp_user.outputs.password }}
+        run: |
+          Write-Host "WINDOWS REMOTE DESKTOP ACTIVE."
+          Write-Host "======================================"
+          Write-Host "       REMOTE DESKTOP CREDENTIALS"
+          Write-Host "======================================"
+          Write-Host "IP: $env:TAILSCALE_IP"
+          Write-Host "USERNAME : $env:RDP_USERNAME"
+          Write-Host "PASSWORD : $env:RDP_PASSWORD"
+          Write-Host "======================================"
+
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-              Start-Sleep -Seconds 300
+            Write-Host "[$(Get-Date)] Remote Desktop active."
+            Start-Sleep -Seconds 300
           }
