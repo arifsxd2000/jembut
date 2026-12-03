@@ -908,3 +908,9 @@ if ($env:GITHUB_STEP_SUMMARY) {
 if ($failures.Count -gt 0) {
     throw "Full debloat incomplete: $($failures.Count) failure(s). See C:\debloat\report.txt"
 }
+
+# Native commands (e.g. schtasks.exe on protected tasks) can leave a non-zero
+# $LASTEXITCODE even when every check passed. Force a clean process exit so the
+# CI step reports success instead of "Process completed with exit code 1".
+$global:LASTEXITCODE = 0
+exit 0
