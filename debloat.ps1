@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Full debloat for Windows Server 2022 (GitHub Actions RDP runner).
+# Full debloat for Windows Server 2025 (GitHub Actions RDP runner).
 # Must run in Windows PowerShell 5.1 because the Appx module is not PS7-compatible.
 
 $ErrorActionPreference = "Continue"
@@ -206,7 +206,7 @@ if ($appxAvailable) {
         catch {
             $message = $_.Exception.Message
             # Edge is a system component and its provisioned package cannot be
-            # deprovisioned on Server 2022; treat it as protected, not a failure.
+            # deprovisioned on Windows Server; treat it as protected, not a failure.
             $isEdge = $package.PackageName -match '^Microsoft\.MicrosoftEdge' -or $package.DisplayName -match 'Microsoft Edge'
             if ($isEdge -or $message -match 'cannot be uninstalled|part of Windows|non-removable|0x80073CFA|0x80073CF9|0x80070005|Access is denied') {
                 $protectedAppx.Add($package.DisplayName)
