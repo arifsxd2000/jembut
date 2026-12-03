@@ -118,7 +118,7 @@ $script:KeepAppx = @(
     '^Microsoft\.Windows\.OOBENetworkConnectionFlow$'
     '^Microsoft\.Windows\.PinningConfirmationDialog$'
     '^Microsoft\.Windows\.Search$'
-    '^Microsoft\.Windows\.SecHealthUI$'
+    '^Microsoft\.(Windows\.)?SecHealthUI$'
     '^Microsoft\.Windows\.SecureAssessmentBrowser$'
     '^Microsoft\.Windows\.ShellExperienceHost$'
     '^Microsoft\.Windows\.StartMenuExperienceHost$'
