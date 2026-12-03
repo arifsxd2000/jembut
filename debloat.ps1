@@ -11,6 +11,13 @@ $failures = New-Object System.Collections.Generic.List[string]
 $protectedTasks = New-Object System.Collections.Generic.List[string]
 $protectedAppx = New-Object System.Collections.Generic.List[string]
 $nonRemovableAppx = New-Object System.Collections.Generic.List[string]
+$protectedServices = New-Object System.Collections.Generic.List[string]
+$partialServices = New-Object System.Collections.Generic.List[string]
+
+# GitHub-hosted runner infrastructure. Do not disable or stop this task.
+$keepTasks = @(
+    '\HostedComputeAgent'
+)
 
 function Write-Report {
     param([string]$Message)
@@ -198,7 +205,10 @@ if ($appxAvailable) {
         }
         catch {
             $message = $_.Exception.Message
-            if ($message -match 'cannot be uninstalled|part of Windows|non-removable|0x80073CFA|0x80073CF9|0x80070005|Access is denied') {
+            # Edge is a system component and its provisioned package cannot be
+            # deprovisioned on Server 2022; treat it as protected, not a failure.
+            $isEdge = $package.PackageName -match '^Microsoft\.MicrosoftEdge' -or $package.DisplayName -match 'Microsoft Edge'
+            if ($isEdge -or $message -match 'cannot be uninstalled|part of Windows|non-removable|0x80073CFA|0x80073CF9|0x80070005|Access is denied') {
                 $protectedAppx.Add($package.DisplayName)
                 Write-Report "  [protected-appx] $($package.DisplayName) - $message"
             }
@@ -406,17 +416,50 @@ foreach ($entry in $services) {
         continue
     }
 
-    try {
-        if ($service.Status -ne "Stopped") {
+    # Stop may fail for per-user services (e.g. TabletInputService); disabling
+    # the startup type is still enough, so record it and carry on.
+    $stopError = $null
+    if ($service.Status -ne "Stopped") {
+        try {
             Stop-Service -Name $entry.Name -Force -ErrorAction Stop
         }
+        catch {
+            $stopError = $_.Exception.Message
+        }
+    }
+
+    try {
         Set-Service -Name $entry.Name -StartupType Disabled -ErrorAction Stop
         $disabledServices.Add($entry.Name)
-        Write-Report "  [disabled] $($entry.Name) - $($entry.Why)"
+        if ($stopError) {
+            $partialServices.Add($entry.Name)
+            Write-Report "  [disabled] $($entry.Name) - $($entry.Why) (stop deferred: $stopError)"
+        }
+        else {
+            Write-Report "  [disabled] $($entry.Name) - $($entry.Why)"
+        }
+        continue
     }
     catch {
-        Add-Failure ("service {0}: {1}" -f $entry.Name, $_.Exception.Message)
+        $setError = $_.Exception.Message
     }
+
+    # Some services (e.g. Delivery Optimization) reject Set-Service even when
+    # running as admin. Fall back to the service registry Start value (4 = Disabled).
+    $serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$($entry.Name)"
+    if (Test-Path $serviceKey) {
+        try {
+            Set-ItemProperty -Path $serviceKey -Name Start -Value 4 -Force -ErrorAction Stop
+            $protectedServices.Add($entry.Name)
+            Write-Report "  [registry-disabled] $($entry.Name) - $($entry.Why) (Start=4; Set-Service: $setError)"
+            continue
+        }
+        catch {
+            Add-Failure ("service {0}: {1}" -f $entry.Name, $_.Exception.Message)
+            continue
+        }
+    }
+    Add-Failure ("service {0}: {1}" -f $entry.Name, $setError)
 }
 
 # WaaSMedicSvc is protected; set registry Start=4 and do not hard-fail if it stays running.
@@ -493,13 +536,17 @@ $taskPaths = @(
 foreach ($path in $taskPaths) {
     $tasks = @(Get-ScheduledTask -TaskPath $path -ErrorAction SilentlyContinue)
     foreach ($task in $tasks) {
+        $taskId = "$($task.TaskPath)$($task.TaskName)"
+        if ($keepTasks -contains $taskId) {
+            Write-Report "  [kept] $taskId - runner infrastructure"
+            continue
+        }
         if ($task.State -eq "Disabled") { continue }
         try {
             Disable-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction Stop | Out-Null
-            Write-Report "  [task disabled] $($task.TaskPath)$($task.TaskName)"
+            Write-Report "  [task disabled] $taskId"
         }
         catch {
-            $taskId = "$($task.TaskPath)$($task.TaskName)"
             $message = $_.Exception.Message
 
             if ($message -match 'currently running|0x80041326') {
@@ -650,8 +697,21 @@ Write-Report "VERIFY services:"
 foreach ($name in $disabledServices) {
     $svc = Get-CimInstance Win32_Service -Filter "Name='$name'" -ErrorAction SilentlyContinue
     if (-not $svc) { continue }
-    if ($svc.State -ne "Stopped" -or $svc.StartMode -ne "Disabled") {
+    $isPartial = $partialServices -contains $name
+    if ($svc.StartMode -ne "Disabled" -or (-not $isPartial -and $svc.State -ne "Stopped")) {
         Add-Failure ("service {0} state={1} start={2}" -f $name, $svc.State, $svc.StartMode)
+    }
+    elseif ($isPartial) {
+        Write-Report "  [partial] $name state=$($svc.State) start=$($svc.StartMode) - stops at next logon/reboot"
+    }
+}
+foreach ($name in $protectedServices) {
+    $start = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name Start -ErrorAction SilentlyContinue).Start
+    if ($start -ne 4) {
+        Add-Failure ("service {0} registry Start={1} expected 4" -f $name, $start)
+    }
+    else {
+        Write-Report "  [registry] $name Start=4 - disabled at next boot"
     }
 }
 
@@ -670,6 +730,10 @@ foreach ($path in $taskPaths) {
     foreach ($task in $tasks) {
         if ($task.State -ne "Disabled") {
             $taskId = "$($task.TaskPath)$($task.TaskName)"
+            if ($keepTasks -contains $taskId) {
+                Write-Report "  [kept] $taskId state=$($task.State) - runner infrastructure"
+                continue
+            }
             if ($protectedTasks -contains $taskId) {
                 Write-Report "  [protected] $taskId state=$($task.State) - neutralized by disabled service/policy"
             }
