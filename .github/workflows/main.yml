@@ -27,18 +27,88 @@ jobs:
       # 02. SYSTEM INFORMATION
       # ==========================================
       - name: SYSTEM INFORMATION
-        shell: pwsh
+        shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
 
-          Get-ComputerInfo |
-            Select-Object WindowsProductName, WindowsVersion,
-              OsBuildNumber, CsProcessors, CsTotalPhysicalMemory |
-            Format-List
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $vol = Get-Volume -DriveLetter C -ErrorAction SilentlyContinue
 
-          Get-Volume |
-            Where-Object DriveLetter |
-            Format-Table DriveLetter, Size, SizeRemaining
+          $ramGB = [math]::Round($cs.TotalPhysicalMemory / 1GB, 2)
+          $diskGB = if ($vol) { [math]::Round($vol.Size / 1GB, 2) } else { "n/a" }
+          $freeGB = if ($vol) { [math]::Round($vol.SizeRemaining / 1GB, 2) } else { "n/a" }
+
+          $appxCount = "n/a"
+          try {
+            $appxCount = @(Get-AppxPackage -AllUsers -ErrorAction Stop).Count
+          }
+          catch {
+            Write-Warning "Appx baseline count unavailable: $($_.Exception.Message)"
+          }
+          $svcCount = @(Get-Service -ErrorAction SilentlyContinue |
+            Where-Object { $_.Status -eq "Running" }).Count
+          $taskCount = @(Get-ScheduledTask -ErrorAction SilentlyContinue |
+            Where-Object { $_.State -ne "Disabled" }).Count
+          $procCount = @(Get-Process -ErrorAction SilentlyContinue).Count
+          $startupCount = @(Get-CimInstance Win32_StartupCommand -ErrorAction SilentlyContinue).Count
+          $ramUsedGB = [math]::Round(($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1MB, 2)
+          $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+          $rtp = if ($mp) { $mp.RealTimeProtectionEnabled } else { "n/a" }
+
+          Write-Host "ACTUAL RUNNER HARDWARE (measured on this VM)"
+          Write-Host "OS: $($os.Caption) build $($os.BuildNumber)"
+          Write-Host "CPU: $($cpu.Name)"
+          Write-Host "Cores: $($cpu.NumberOfCores) physical / $($cpu.NumberOfLogicalProcessors) logical"
+          Write-Host "RAM: $ramGB GB"
+          Write-Host "Disk C: $diskGB GB total, $freeGB GB free"
+          Write-Host "Baseline: $appxCount Appx, $svcCount running services, $taskCount enabled tasks, $procCount processes"
+
+          $summary = @(
+            "## Actual runner hardware (measured, not assumed)",
+            "",
+            "| Item | Value |",
+            "|---|---|",
+            "| OS | $($os.Caption) build $($os.BuildNumber) |",
+            "| CPU | $($cpu.Name) |",
+            "| Cores / logical | $($cpu.NumberOfCores) / $($cpu.NumberOfLogicalProcessors) |",
+            "| RAM | $ramGB GB |",
+            "| Disk C: | $diskGB GB total / $freeGB GB free |",
+            "| Appx packages (baseline) | $appxCount |",
+            "| Running services (baseline) | $svcCount |",
+            "| Enabled tasks (baseline) | $taskCount |",
+            "| Processes (baseline) | $procCount |",
+            "| Startup items (baseline) | $startupCount |",
+            "| RAM used (baseline) | $ramUsedGB GB |",
+            "| Defender real-time (baseline) | $rtp |",
+            "| Workflow label | windows-2022 |"
+          ) -join "`n"
+
+          $baseline = [pscustomobject]@{
+            Time              = (Get-Date).ToString("s")
+            OS                = "$($os.Caption) build $($os.BuildNumber)"
+            CPU               = $cpu.Name
+            Cores             = $cpu.NumberOfCores
+            LogicalProcessors = $cpu.NumberOfLogicalProcessors
+            RamGB             = $ramGB
+            DiskGB            = $diskGB
+            DiskFreeGB        = $freeGB
+            AppxPackages      = $appxCount
+            RunningServices   = $svcCount
+            EnabledTasks      = $taskCount
+            Processes         = $procCount
+            StartupItems      = $startupCount
+            RamUsedGB         = $ramUsedGB
+            DefenderRtp       = $rtp
+          }
+
+          New-Item -ItemType Directory -Path "C:\debloat" -Force | Out-Null
+          $baseline | ConvertTo-Json | Set-Content -Path "C:\debloat\baseline.json" -Encoding UTF8
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8
+          }
 
       # ==========================================
       # 03. ENSURE CHROME
@@ -47,6 +117,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
 
           $pf = [Environment]::GetFolderPath("ProgramFiles")
           $pf86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
@@ -100,14 +171,29 @@ jobs:
           Write-Host "Chrome installed: $chrome"
 
       # ==========================================
-      # 04. AGGRESSIVE DEBLOAT + REMOVE UNUSED BROWSERS
+      # 04. APPX CLEANUP
       # ==========================================
-      - name: WINDOWS DEBLOAT AND BROWSER CLEANUP
-        shell: pwsh
+      # The GitHub windows-2022 image already disables Defender real-time,
+      # Windows Update, DiagTrack, SysMain, dmwappushservice, gupdate/gupdatem,
+      # and most telemetry scheduled tasks. Enforce that baseline idempotently
+      # instead of assuming it, then add only what is actually still present.
+
+      - name: APPX CLEANUP (WINDOWS POWERSHELL 5.1)
+        shell: powershell
         run: |
+          # PowerShell 7 cannot load the Appx module on Windows Server 2022.
+          # Running this step in Windows PowerShell 5.1 fixes 0x80131539.
           $ErrorActionPreference = "Continue"
 
-          # Remove unnecessary provisioned / installed inbox apps.
+          try {
+            Import-Module Appx -ErrorAction Stop
+          }
+          catch {
+            Write-Warning "Appx module unavailable; skipping Appx cleanup."
+            Write-Warning $_.Exception.Message
+            exit 0
+          }
+
           $remove = @(
             "Microsoft.BingNews",
             "Microsoft.BingWeather",
@@ -122,23 +208,227 @@ jobs:
             "Microsoft.XboxIdentityProvider",
             "Microsoft.GamingApp",
             "Clipchamp.Clipchamp",
-            "Microsoft.Windows.DevHome"
+            "Microsoft.Windows.DevHome",
+            "Microsoft.MicrosoftOfficeHub",
+            "Microsoft.SkypeApp",
+            "Microsoft.Todos",
+            "Microsoft.PowerAutomateDesktop",
+            "Microsoft.WindowsMaps",
+            "Microsoft.WindowsCamera",
+            "Microsoft.MicrosoftStickyNotes",
+            "Microsoft.ZuneMusic",
+            "Microsoft.ZuneVideo"
           )
 
-          foreach ($name in $remove) {
-            Write-Host "Removing inbox app: $name"
-
-            Get-AppxPackage -AllUsers -Name $name |
-              Remove-AppxPackage -AllUsers -ErrorAction SilentlyContinue
-
-            Get-AppxProvisionedPackage -Online |
-              Where-Object DisplayName -eq $name |
-              Remove-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
-              Out-Null
+          $installed = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue)
+          Write-Host "Installed Appx packages: $($installed.Count)"
+          $installed | Sort-Object Name | ForEach-Object {
+            Write-Host ("  {0} {1}" -f $_.Name, $_.Version)
           }
 
-          # Remove Microsoft Edge browser, but KEEP Edge WebView2.
-          # WebView2 is a shared Windows runtime and is not the Edge browser.
+          foreach ($name in $remove) {
+            $packages = @(Get-AppxPackage -AllUsers -Name $name -ErrorAction SilentlyContinue)
+            if ($packages.Count -eq 0) {
+              Write-Host "  [not present] $name"
+            }
+            else {
+              foreach ($package in $packages) {
+                try {
+                  Remove-AppxPackage -Package $package.PackageFullName -AllUsers -ErrorAction Stop
+                  Write-Host "  [removed] $($package.PackageFullName)"
+                }
+                catch {
+                  Write-Warning "  [failed] $($package.PackageFullName): $($_.Exception.Message)"
+                }
+              }
+            }
+
+            $provisioned = @(
+              Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -eq $name }
+            )
+            foreach ($package in $provisioned) {
+              try {
+                Remove-AppxProvisionedPackage -Online -PackageName $package.PackageName -ErrorAction Stop | Out-Null
+                Write-Host "  [deprovisioned] $($package.PackageName)"
+              }
+              catch {
+                Write-Warning "  [deprovision failed] $($package.PackageName): $($_.Exception.Message)"
+              }
+            }
+          }
+
+          Write-Host "Appx cleanup finished."
+
+      # ==========================================
+      # 05. SERVICE / TASK / POLICY DEBLOAT
+      # ==========================================
+      - name: DEBLOAT SERVICES, TASKS, POLICIES
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          function Disable-ServiceIfPresent {
+            param([string]$Name, [string]$Why)
+
+            $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+            if (-not $svc) {
+              Write-Host "  [not installed] $Name"
+              return
+            }
+            if ($svc.StartType -eq "Disabled" -and $svc.Status -eq "Stopped") {
+              Write-Host "  [already disabled] $Name"
+              return
+            }
+
+            try {
+              if ($svc.Status -ne "Stopped") {
+                Stop-Service -Name $Name -Force -ErrorAction Stop
+              }
+              Set-Service -Name $Name -StartupType Disabled -ErrorAction Stop
+              Write-Host "  [disabled] $Name - $Why"
+            }
+            catch {
+              Write-Warning "  [kept] $Name - $($_.Exception.Message)"
+            }
+          }
+
+          Write-Host "Enforcing image baseline services:"
+          foreach ($name in @(
+            "wuauserv", "DiagTrack", "SysMain", "dmwappushservice",
+            "InventorySvc", "PcaSvc", "StorSvc", "gupdate", "gupdatem"
+          )) {
+            Disable-ServiceIfPresent $name "image baseline"
+          }
+
+          Write-Host "Disabling remaining non-essential services:"
+          Disable-ServiceIfPresent "WSearch" "Windows Search indexing"
+          Disable-ServiceIfPresent "WerSvc" "Windows Error Reporting"
+          Disable-ServiceIfPresent "Fax" "Fax"
+          Disable-ServiceIfPresent "MapsBroker" "Maps"
+          Disable-ServiceIfPresent "RetailDemo" "Retail demo"
+          Disable-ServiceIfPresent "PhoneSvc" "Phone service"
+          Disable-ServiceIfPresent "TabletInputService" "Touch keyboard/pen"
+          Disable-ServiceIfPresent "docker" "Docker engine"
+          Disable-ServiceIfPresent "com.docker.service" "Docker Desktop"
+          Disable-ServiceIfPresent "edgeupdate" "Edge updater"
+          Disable-ServiceIfPresent "edgeupdatem" "Edge updater"
+          Disable-ServiceIfPresent "MicrosoftEdgeUpdateService" "Edge updater"
+          Disable-ServiceIfPresent "XblAuthManager" "Xbox"
+          Disable-ServiceIfPresent "XblGameSave" "Xbox"
+          Disable-ServiceIfPresent "XboxNetApiSvc" "Xbox"
+          Disable-ServiceIfPresent "XboxGipSvc" "Xbox"
+          Disable-ServiceIfPresent "RemoteRegistry" "Remote registry"
+
+          function Disable-TaskIfPresent {
+            param([string]$Path, [string]$Name)
+
+            $task = Get-ScheduledTask -TaskPath $Path -TaskName $Name -ErrorAction SilentlyContinue
+            if (-not $task) {
+              Write-Host "  [not present] $Path$Name"
+              return
+            }
+            if ($task.State -eq "Disabled") {
+              Write-Host "  [already disabled] $Path$Name"
+              return
+            }
+
+            try {
+              Disable-ScheduledTask -TaskPath $Path -TaskName $Name -ErrorAction Stop | Out-Null
+              Write-Host "  [disabled] $Path$Name"
+            }
+            catch {
+              Write-Warning "  [kept] $Path$Name - $($_.Exception.Message)"
+            }
+          }
+
+          Write-Host "Disabling remaining update/telemetry tasks:"
+          Disable-TaskIfPresent "\" "GoogleUpdateTaskMachineCore"
+          Disable-TaskIfPresent "\" "GoogleUpdateTaskMachineUA"
+          Disable-TaskIfPresent "\" "MicrosoftEdgeUpdateTaskMachineCore"
+          Disable-TaskIfPresent "\" "MicrosoftEdgeUpdateTaskMachineUA"
+          Disable-TaskIfPresent "\Microsoft\Windows\Windows Error Reporting\" "QueueReporting"
+          Disable-TaskIfPresent "\Microsoft\Windows\DiskDiagnostic\" "Microsoft-Windows-DiskDiagnosticDataCollector"
+          Disable-TaskIfPresent "\Microsoft\Windows\Maintenance\" "WinSAT"
+          Disable-TaskIfPresent "\Microsoft\Windows\Application Experience\" "Microsoft Compatibility Appraiser"
+          Disable-TaskIfPresent "\Microsoft\Windows\Application Experience\" "ProgramDataUpdater"
+          Disable-TaskIfPresent "\Microsoft\Windows\Customer Experience Improvement Program\" "Consolidator"
+          Disable-TaskIfPresent "\Microsoft\Windows\Feedback\Siuf\" "DmClient"
+          Disable-TaskIfPresent "\Microsoft\Windows\UpdateOrchestrator\" "Schedule Scan"
+          Disable-TaskIfPresent "\Microsoft\Windows\UpdateOrchestrator\" "USO_UxBroker"
+
+          function Set-RegValue {
+            param(
+              [string]$Path,
+              [string]$Name,
+              [object]$Value,
+              [string]$Type = "DWord"
+            )
+
+            if (-not (Test-Path $Path)) {
+              New-Item -Path $Path -Force | Out-Null
+            }
+            New-ItemProperty -Path $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+          }
+
+          Write-Host "Applying consumer/telemetry policies:"
+          $cloud = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent"
+          Set-RegValue $cloud "DisableWindowsConsumerFeatures" 1
+          Set-RegValue $cloud "DisableSoftLanding" 1
+          Set-RegValue $cloud "DisableCloudOptimizedContent" 1
+          Set-RegValue $cloud "DisableConsumerAccountStateContent" 1
+
+          $system = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System"
+          Set-RegValue $system "EnableActivityFeed" 0
+          Set-RegValue $system "PublishUserActivities" 0
+          Set-RegValue $system "UploadUserActivities" 0
+
+          $search = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search"
+          Set-RegValue $search "AllowCortana" 0
+          Set-RegValue $search "DisableWebSearch" 1
+          Set-RegValue $search "ConnectedSearchUseWeb" 0
+
+          Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "DisableSearchBoxSuggestions" 1
+          Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR" "AllowGameDVR" 0
+          Set-RegValue "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching" "SearchOrderConfig" 0
+          Set-RegValue "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy" "LetAppsRunInBackground" 2
+
+          $chrome = "HKLM:\SOFTWARE\Policies\Google\Chrome"
+          Set-RegValue $chrome "BackgroundModeEnabled" 0
+          Set-RegValue $chrome "EnableMediaRouter" 0
+          Set-RegValue $chrome "MetricsReportingEnabled" 0
+          Set-RegValue $chrome "UserFeedbackAllowed" 0
+
+          Write-Host "Applying foreground responsiveness tuning:"
+          $mm = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"
+          Set-RegValue $mm "NetworkThrottlingIndex" -1
+          Set-RegValue $mm "SystemResponsiveness" 0
+
+          & fsutil.exe behavior set disablelastaccess 1 | Out-Null
+
+          Write-Host "Configuring power profile:"
+          & powercfg.exe /setactive SCHEME_MIN 2>$null
+          & powercfg.exe /h off 2>$null
+          & powercfg.exe /change standby-timeout-ac 0 2>$null
+          & powercfg.exe /change monitor-timeout-ac 0 2>$null
+          & powercfg.exe /change disk-timeout-ac 0 2>$null
+          & powercfg.exe /change hibernate-timeout-ac 0 2>$null
+          Write-Host ("  Active scheme: " + ((& powercfg.exe /getactivescheme) -join " "))
+
+          Write-Host "Service/task/policy debloat complete."
+
+      # ==========================================
+      # 06. REMOVE EDGE + FIREFOX
+      # ==========================================
+      - name: REMOVE EDGE AND FIREFOX (KEEP CHROME + WEBVIEW2)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          Get-Process msedge, MicrosoftEdgeUpdate -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+
+          Write-Host "Removing Microsoft Edge browser (WebView2 is preserved)..."
           $edgeRoots = @(
             "${env:ProgramFiles(x86)}\Microsoft\Edge\Application",
             "$env:ProgramFiles\Microsoft\Edge\Application"
@@ -149,14 +439,30 @@ jobs:
               Where-Object { $_.FullName -match '\\Installer\\setup\.exe$' }
 
             foreach ($setup in $setups) {
-              Write-Host "Uninstalling Microsoft Edge using: $($setup.FullName)"
-              Start-Process -FilePath $setup.FullName `
+              Write-Host "  Uninstalling Edge: $($setup.FullName)"
+              $process = Start-Process -FilePath $setup.FullName `
                 -ArgumentList "--uninstall --system-level --force-uninstall" `
-                -Wait -NoNewWindow -ErrorAction SilentlyContinue
+                -Wait -PassThru -NoNewWindow -ErrorAction SilentlyContinue
+              if ($process) {
+                Write-Host "  Edge uninstaller exit code: $($process.ExitCode)"
+              }
             }
           }
 
-          # Remove Firefox if it exists (machine-wide or per-user install).
+          foreach ($path in @(
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application",
+            "$env:ProgramFiles\Microsoft\Edge\Application"
+          )) {
+            if ($path -and (Test-Path $path)) {
+              Remove-Item $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Remove-Item "C:\SeleniumWebDrivers\EdgeDriver" -Recurse -Force -ErrorAction SilentlyContinue
+
+          Get-Process firefox -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+
+          Write-Host "Removing Firefox..."
           $firefoxUninstallers = @(
             "$env:ProgramFiles\Mozilla Firefox\uninstall\helper.exe",
             "${env:ProgramFiles(x86)}\Mozilla Firefox\uninstall\helper.exe"
@@ -170,62 +476,134 @@ jobs:
 
           foreach ($uninstaller in ($firefoxUninstallers | Select-Object -Unique)) {
             if (Test-Path $uninstaller) {
-              Write-Host "Uninstalling Firefox: $uninstaller"
-              Start-Process -FilePath $uninstaller `
-                -ArgumentList "/S" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+              Write-Host "  Uninstalling Firefox: $uninstaller"
+              $process = Start-Process -FilePath $uninstaller `
+                -ArgumentList "/S" -Wait -PassThru -NoNewWindow -ErrorAction SilentlyContinue
+              if ($process) {
+                Write-Host "  Firefox uninstaller exit code: $($process.ExitCode)"
+              }
             }
           }
 
-          # Disable consumer suggestions.
-          $policy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent"
-          New-Item $policy -Force | Out-Null
-          New-ItemProperty $policy -Name DisableWindowsConsumerFeatures `
-            -Value 1 -PropertyType DWord -Force | Out-Null
-
-          # Disable game capture.
-          $game = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR"
-          New-Item $game -Force | Out-Null
-          New-ItemProperty $game -Name AllowGameDVR `
-            -Value 0 -PropertyType DWord -Force | Out-Null
-
-          # Disable Xbox services only.
-          $services = @("XblAuthManager", "XblGameSave", "XboxNetApiSvc", "XboxGipSvc")
-          foreach ($service in $services) {
-            if (Get-Service $service -ErrorAction SilentlyContinue) {
-              Stop-Service $service -Force -ErrorAction SilentlyContinue
-              Set-Service $service -StartupType Disabled -ErrorAction SilentlyContinue
+          foreach ($path in @(
+            "$env:ProgramFiles\Mozilla Firefox",
+            "${env:ProgramFiles(x86)}\Mozilla Firefox"
+          )) {
+            if ($path -and (Test-Path $path)) {
+              Remove-Item $path -Recurse -Force -ErrorAction SilentlyContinue
             }
           }
+          Remove-Item "C:\SeleniumWebDrivers\GeckoDriver" -Recurse -Force -ErrorAction SilentlyContinue
 
-          # Confirm browser cleanup. WebView2 is intentionally excluded.
-          $edgeExe = @(
-            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
-          ) | Where-Object { $_ -and (Test-Path $_) }
+          foreach ($profile in $userProfiles) {
+            Remove-Item (Join-Path $profile.FullName "AppData\Local\Mozilla") -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item (Join-Path $profile.FullName "AppData\Roaming\Mozilla") -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
-          $firefoxExe = @(
+          foreach ($taskName in @("MicrosoftEdgeUpdateTaskMachineCore", "MicrosoftEdgeUpdateTaskMachineUA")) {
+            Get-ScheduledTask -TaskPath "\" -TaskName $taskName -ErrorAction SilentlyContinue |
+              Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+          }
+
+          $chrome = @(
+            "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $chrome) {
+            throw "Chrome is missing after browser cleanup."
+          }
+
+          $edge = @(
+            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          ) | Where-Object { Test-Path $_ }
+
+          if ($edge) {
+            Write-Warning "Edge executable remains: $($edge -join ', ')"
+          }
+          else {
+            Write-Host "Edge browser removed."
+          }
+
+          $firefox = @(
             "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
             "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe"
-          ) | Where-Object { $_ -and (Test-Path $_) }
+          ) | Where-Object { Test-Path $_ }
 
-          if ($edgeExe) { Write-Warning "Edge executable remains: $($edgeExe -join ', ')" }
-          else { Write-Host "Microsoft Edge browser removed." }
+          if ($firefox) {
+            Write-Warning "Firefox executable remains: $($firefox -join ', ')"
+          }
+          else {
+            Write-Host "Firefox removed."
+          }
 
-          if ($firefoxExe) { Write-Warning "Firefox executable remains: $($firefoxExe -join ', ')" }
-          else { Write-Host "Firefox removed or was not installed." }
+          $webview = @(
+            "$env:ProgramFiles\Microsoft\EdgeWebView\Application",
+            "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application"
+          ) | Where-Object { Test-Path $_ }
 
-          Write-Host "Debloat and browser cleanup completed."
+          if ($webview) {
+            Write-Host "WebView2 preserved: $($webview -join ', ')"
+          }
+          else {
+            Write-Host "WebView2 not detected."
+          }
+
+          Get-Volume -DriveLetter C |
+            Format-Table DriveLetter, Size, SizeRemaining -AutoSize
 
       # ==========================================
-      # 05. WINDOWS LIGHT UI
+      # 06B. FULL DEBLOAT TOP-UP + HARD VERIFICATION
       # ==========================================
-      - name: WINDOWS 11 LIGHT CUSTOMIZATION
+      # Runs the explicit full-debloat script. It removes every removable
+      # non-system Appx package, OneDrive/Teams leftovers, extra services,
+      # telemetry/update tasks, optional legacy features, and then FAILS
+      # the job if any targeted item is still enabled.
+      - name: FULL DEBLOAT TOP-UP + HARD VERIFICATION
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $script = Join-Path $env:GITHUB_WORKSPACE "debloat.ps1"
+          if (-not (Test-Path $script)) {
+            throw "debloat.ps1 not found at $script"
+          }
+
+          & $script
+          if (-not $?) {
+            throw "Full debloat script reported failure."
+          }
+
+      # ==========================================
+      # 06C. DEBLOAT PROOF ARTIFACT
+      # ==========================================
+      - name: UPLOAD DEBLOAT PROOF
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debloat-proof-${{ github.run_id }}
+          path: |
+            C:/debloat/baseline.json
+            C:/debloat/report.txt
+            C:/debloat/before.json
+            C:/debloat/after.json
+          if-no-files-found: warn
+
+      # ==========================================
+      # 07. WINDOWS SERVER LIGHT UI + PERFORMANCE
+      # ==========================================
+      - name: WINDOWS SERVER LIGHT CUSTOMIZATION
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
           $hive = "HKU\RDPDefault"
           $file = "$env:SystemDrive\Users\Default\NTUSER.DAT"
+
+          if (Test-Path "Registry::HKEY_USERS\RDPDefault") {
+            & reg.exe unload $hive | Out-Null
+          }
 
           & reg.exe load $hive $file
 
@@ -254,14 +632,14 @@ jobs:
                 -Force | Out-Null
             }
 
-            # Light theme
+            # Light theme, but transparency off: it is expensive over RDP.
             $theme = "$root\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 
             Set-ProfileValue $theme AppsUseLightTheme 1 DWord
             Set-ProfileValue $theme SystemUsesLightTheme 1 DWord
-            Set-ProfileValue $theme EnableTransparency 1 DWord
+            Set-ProfileValue $theme EnableTransparency 0 DWord
 
-            # Explorer
+            # Explorer: keep usability, remove animations/ads.
             $explorer = "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
 
             Set-ProfileValue $explorer HideFileExt 0 DWord
@@ -271,26 +649,26 @@ jobs:
             Set-ProfileValue $explorer TaskbarDa 0 DWord
             Set-ProfileValue $explorer TaskbarMn 0 DWord
             Set-ProfileValue $explorer ShowTaskViewButton 0 DWord
+            Set-ProfileValue $explorer TaskbarAnimations 0 DWord
+            Set-ProfileValue $explorer ListviewAlphaSelect 0 DWord
+            Set-ProfileValue $explorer ListviewShadow 0 DWord
+            Set-ProfileValue $explorer DragFullWindows 0 DWord
+            Set-ProfileValue $explorer ShowSyncProviderNotifications 0 DWord
 
-            # Desktop
+            # Desktop: snappy menus, keep wallpaper, keep ClearType.
             $desktop = "$root\Control Panel\Desktop"
 
-            Set-ProfileValue $desktop MenuShowDelay "100" String
+            Set-ProfileValue $desktop MenuShowDelay "0" String
             Set-ProfileValue $desktop WallpaperStyle "10" String
             Set-ProfileValue $desktop TileWallpaper "0" String
+            Set-ProfileValue $desktop DragFullWindows "0" String
 
-            # Clipboard history
-            $clipboard = "$root\Software\Microsoft\Clipboard"
-
-            Set-ProfileValue $clipboard EnableClipboardHistory 1 DWord
-
-            # Visual effects
+            # Visual effects: best performance preset.
             $visual = "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects"
 
             Set-ProfileValue $visual VisualFXSetting 2 DWord
 
-            # Enable Windows font smoothing and ClearType for sharper RDP text.
-            # These values are written to the Default User profile so the RDP user inherits them.
+            # Font smoothing and ClearType for sharp RDP text.
             Set-ProfileValue $desktop FontSmoothing "2" String
             Set-ProfileValue $desktop FontSmoothingType 2 DWord
             Set-ProfileValue $desktop FontSmoothingGamma 1500 DWord
@@ -302,15 +680,47 @@ jobs:
             Set-ProfileValue $cleartype GammaLevel 2200 DWord
             Set-ProfileValue $cleartype PixelStructure 1 DWord
             Set-ProfileValue $cleartype RenderingMode 5 DWord
+
+            # DWM: no Aero Peek, no thumbnail hibernation.
+            $dwm = "$root\Software\Microsoft\Windows\DWM"
+            Set-ProfileValue $dwm EnableAeroPeek 0 DWord
+            Set-ProfileValue $dwm AlwaysHibernateThumbnails 0 DWord
+
+            # Remove Explorer startup delay.
+            $serialize = "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize"
+            Set-ProfileValue $serialize StartupDelayInMSec 0 DWord
+
+            # Clipboard history is useful over RDP.
+            $clipboard = "$root\Software\Microsoft\Clipboard"
+            Set-ProfileValue $clipboard EnableClipboardHistory 1 DWord
+
+            # Privacy/ads.
+            $advertising = "$root\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"
+            Set-ProfileValue $advertising Enabled 0 DWord
+
+            $privacy = "$root\Software\Microsoft\Windows\CurrentVersion\Privacy"
+            Set-ProfileValue $privacy TailoredExperiencesWithDiagnosticDataEnabled 0 DWord
+
+            $content = "$root\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+            Set-ProfileValue $content SoftLandingEnabled 0 DWord
+            Set-ProfileValue $content SubscribedContent-338388Enabled 0 DWord
+            Set-ProfileValue $content SubscribedContent-338389Enabled 0 DWord
+            Set-ProfileValue $content SubscribedContent-353694Enabled 0 DWord
+            Set-ProfileValue $content SubscribedContent-353696Enabled 0 DWord
+            Set-ProfileValue $content SystemPaneSuggestionsEnabled 0 DWord
+            Set-ProfileValue $content SilentInstalledAppsEnabled 0 DWord
+            Set-ProfileValue $content PreInstalledAppsEnabled 0 DWord
+            Set-ProfileValue $content OemPreInstalledAppsEnabled 0 DWord
           }
           finally {
             [GC]::Collect()
             [GC]::WaitForPendingFinalizers()
+            Start-Sleep -Milliseconds 500
 
             & reg.exe unload $hive
 
             if ($LASTEXITCODE -ne 0) {
-              throw "Unable to unload profile registry."
+              Write-Warning "Unable to unload default profile registry."
             }
           }
 
@@ -410,7 +820,7 @@ jobs:
             -ErrorAction SilentlyContinue
 
           if ($existing) {
-            Set-LocalUser -Name $username -Password $secure
+            Set-LocalUser -Name $username -Password $secure -PasswordNeverExpires $true
             Enable-LocalUser -Name $username
           }
           else {
@@ -421,9 +831,11 @@ jobs:
               -PasswordNeverExpires
           }
 
+          $expected = "$env:COMPUTERNAME\$username"
+
           foreach ($group in @("Administrators", "Remote Desktop Users")) {
-            $member = Get-LocalGroupMember -Group $group |
-              Where-Object { $_.Name -match "\\riflowsxd$" }
+            $member = Get-LocalGroupMember -Group $group -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -eq $expected }
 
             if (-not $member) {
               Add-LocalGroupMember -Group $group -Member $username
@@ -431,8 +843,8 @@ jobs:
           }
 
           # Pass credentials to the final Maintain Remote Desktop step.
-          "username=$username" >> $env:GITHUB_OUTPUT
-          "password=$password" >> $env:GITHUB_OUTPUT
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "username=$username" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "password=$password" -Encoding utf8
 
 
       # ==========================================
@@ -446,62 +858,143 @@ jobs:
           $terminal = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
           $rdp = "$terminal\WinStations\RDP-Tcp"
 
-          Set-ItemProperty $terminal `
-            -Name fDenyTSConnections -Value 0
+          Set-ItemProperty $terminal -Name fDenyTSConnections -Value 0
+          Set-ItemProperty $rdp -Name UserAuthentication -Value 1
+          Set-ItemProperty $rdp -Name SecurityLayer -Value 2
+          Set-ItemProperty $rdp -Name MinEncryptionLevel -Value 3
 
-          Set-ItemProperty $rdp `
-            -Name UserAuthentication -Value 1
+          # Keep theme/wallpaper, but remove expensive RDP redirection/animation work.
+          $rdpPerformance = @{
+            fDisableCam = 1
+            fDisableAudioCapture = 1
+            fDisableLPT = 1
+            fDisableCOM = 1
+            fDisableFullWindowDrag = 1
+            fDisableMenuAnims = 1
+            fDisableThemes = 0
+            fDisableWallpaper = 0
+            fDisableClip = 0
+            fDisableCdm = 0
+            fDisablePrinter = 1
+          }
 
-          Set-ItemProperty $rdp `
-            -Name SecurityLayer -Value 2
+          foreach ($name in $rdpPerformance.Keys) {
+            New-ItemProperty -Path $rdp -Name $name `
+              -Value $rdpPerformance[$name] -PropertyType DWord -Force | Out-Null
+          }
 
-          Set-ItemProperty $rdp `
-            -Name MinEncryptionLevel -Value 3
+          # 0 = allow both RDP UDP and TCP transports.
+          $tsPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
+          if (-not (Test-Path $tsPolicy)) {
+            New-Item $tsPolicy -Force | Out-Null
+          }
+          New-ItemProperty -Path $tsPolicy -Name SelectTransport `
+            -Value 0 -PropertyType DWord -Force | Out-Null
 
-          Get-NetFirewallRule `
-            -DisplayGroup "Remote Desktop" `
-            -ErrorAction SilentlyContinue |
-            Disable-NetFirewallRule
+          # Disable the default "Remote Desktop" firewall rules.
+          Get-NetFirewallRule -Direction Inbound -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.DisplayGroup -eq "Remote Desktop" -or
+              $_.DisplayName -match "Remote Desktop"
+            } |
+            Disable-NetFirewallRule -ErrorAction SilentlyContinue
 
-          Get-NetFirewallRule `
-            -DisplayName "RDP-Tailscale" `
-            -ErrorAction SilentlyContinue |
-            Remove-NetFirewallRule
+          Get-NetFirewallRule -DisplayName "RDP-Tailscale*" -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule -ErrorAction SilentlyContinue
+
+          $tailscaleRanges = @("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 
           New-NetFirewallRule `
-            -DisplayName "RDP-Tailscale" `
+            -DisplayName "RDP-Tailscale-TCP" `
             -Direction Inbound `
             -Protocol TCP `
             -LocalPort 3389 `
-            -RemoteAddress "100.64.0.0/10" `
+            -RemoteAddress $tailscaleRanges `
             -Action Allow `
-            -Profile Any
+            -Profile Any | Out-Null
+
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale-UDP" `
+            -Direction Inbound `
+            -Protocol UDP `
+            -LocalPort 3389 `
+            -RemoteAddress $tailscaleRanges `
+            -Action Allow `
+            -Profile Any | Out-Null
 
           Set-Service TermService -StartupType Automatic
-          Start-Service TermService
+          Restart-Service TermService -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
 
-          Write-Host "RDP configured."
+          if ((Get-Service TermService).Status -ne "Running") {
+            Start-Service TermService
+          }
+
+          Write-Host "RDP configured: TCP/UDP 3389, Tailscale-only, NLA + TLS."
 
       # ==========================================
       # 11. INSTALL TAILSCALE STABLE
       # ==========================================
-      - name: INSTALL LATEST TAILSCALE
+      - name: INSTALL TAILSCALE (HEADLESS / UNATTENDED)
         shell: pwsh
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.106.3-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-          
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
 
-          Write-Host "Tailscale $version installed."
+          $tsVersion = "1.106.3"
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-$tsVersion-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale-$tsVersion.msi"
+
+          Write-Host "Downloading Tailscale $tsVersion..."
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+
+          $signature = Get-AuthenticodeSignature $installerPath
+          if ($signature.Status -ne "Valid") {
+            throw "Tailscale MSI signature invalid: $($signature.Status)"
+          }
+          if ($signature.SignerCertificate.Subject -notmatch "Tailscale") {
+            Write-Warning "Unexpected Tailscale MSI signer: $($signature.SignerCertificate.Subject)"
+          }
+
+          # TS_WINUI=0 avoids the WinUI 3 / Windows App SDK stack on Server 2022.
+          # TS_UNATTENDEDMODE=always keeps Tailscale connected without a logged-in user.
+          $msiArgs = @(
+            "/i", "`"$installerPath`"",
+            "/qn", "/norestart",
+            "TS_WINUI=0",
+            "TS_UNATTENDEDMODE=always"
+          )
+
+          $process = Start-Process msiexec.exe -ArgumentList $msiArgs -Wait -PassThru
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed: $($process.ExitCode)"
+          }
+
+          $service = Get-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+          if (-not $service) {
+            throw "Tailscale service was not installed."
+          }
+          if ($service.Status -ne "Running") {
+            Start-Service Tailscale
+            $service.WaitForStatus("Running", "00:01:00")
+          }
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (-not (Test-Path $ts)) {
+            throw "Tailscale CLI not found at $ts"
+          }
+
+          Write-Host "Installed Tailscale:"
+          & $ts version
 
       # ==========================================
       # 12. CONNECT TAILSCALE
       # ==========================================
       - name: CONNECT TAILSCALE
         shell: pwsh
+        timeout-minutes: 10
         env:
           TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
@@ -517,22 +1010,41 @@ jobs:
             throw "Tailscale executable missing."
           }
 
+          $hostname = "windows-rdp-$env:GITHUB_RUN_ID"
+
+          Write-Host "Connecting Tailscale as $hostname..."
           & $ts up `
             --authkey="$env:TAILSCALE_AUTH_KEY" `
-            --hostname="windows-rdp-$env:GITHUB_RUN_ID" `
-            --accept-dns=false
+            --hostname="$hostname" `
+            --accept-dns=false `
+            --unattended=true
 
           if ($LASTEXITCODE -ne 0) {
+            Write-Warning "tailscale up failed; restarting service and retrying once..."
+            Restart-Service Tailscale -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 5
+            & $ts up `
+              --authkey="$env:TAILSCALE_AUTH_KEY" `
+              --hostname="$hostname" `
+              --accept-dns=false `
+              --unattended=true
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            & $ts status
             throw "Tailscale connection failed."
           }
 
           $ip = $null
 
-          for ($i = 0; $i -lt 20; $i++) {
-            $result = & $ts ip -4
+          for ($i = 0; $i -lt 30; $i++) {
+            $ips = @(& $ts ip -4)
+            $candidate = $ips |
+              Where-Object { $_ -match '^100\.' } |
+              Select-Object -First 1
 
-            if ($result -match '^100\.') {
-              $ip = $result.Trim()
+            if ($candidate) {
+              $ip = $candidate.Trim()
               break
             }
 
@@ -540,24 +1052,37 @@ jobs:
           }
 
           if (-not $ip) {
+            & $ts status
             throw "Tailscale IP unavailable."
           }
 
-          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+          Add-Content -Path $env:GITHUB_ENV -Value "TAILSCALE_IP=$ip" -Encoding utf8
 
           Write-Host "Tailscale connected: $ip"
+          Write-Host "`nTailscale status:"
+          & $ts status
+
+          Write-Host "`nTailscale netcheck (UDP/DERP diagnostics):"
+          try {
+            & $ts netcheck
+          }
+          catch {
+            Write-Warning "netcheck failed: $($_.Exception.Message)"
+          }
 
       # ==========================================
       # 13. VERIFY RDP
       # ==========================================
       - name: VERIFY RDP LISTENER
         shell: pwsh
+        env:
+          RDP_USERNAME: ${{ steps.create_rdp_user.outputs.username }}
         run: |
           $ErrorActionPreference = "Stop"
 
           $ready = $false
 
-          for ($i = 0; $i -lt 20; $i++) {
+          for ($i = 0; $i -lt 30; $i++) {
             $listener = Get-NetTCPConnection `
               -LocalPort 3389 `
               -State Listen `
@@ -579,35 +1104,137 @@ jobs:
             throw "Remote Desktop service is not running."
           }
 
+          $user = Get-LocalUser -Name $env:RDP_USERNAME -ErrorAction SilentlyContinue
+          if (-not $user) {
+            throw "RDP user $env:RDP_USERNAME does not exist."
+          }
+          if (-not $user.Enabled) {
+            throw "RDP user $env:RDP_USERNAME is disabled."
+          }
+
+          $rdpMembers = @(Get-LocalGroupMember -Group "Remote Desktop Users" -ErrorAction SilentlyContinue)
+          $expected = "$env:COMPUTERNAME\$env:RDP_USERNAME"
+          if (-not ($rdpMembers.Name -contains $expected)) {
+            throw "RDP user is not in Remote Desktop Users."
+          }
+
           Write-Host "RDP listener verified."
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          Write-Host "RDP user: $env:RDP_USERNAME"
+
+          $rules = @(Get-NetFirewallRule -DisplayName "RDP-Tailscale*" -ErrorAction SilentlyContinue)
+          if ($rules.Count -eq 0) {
+            throw "Tailscale RDP firewall rules are missing."
+          }
+
+          $rules | Format-Table DisplayName, Direction, Action, Enabled -AutoSize
 
       # ==========================================
-      # 14. CONNECTION SUMMARY
+      # 14. PERFORMANCE SNAPSHOT
+      # ==========================================
+      - name: PERFORMANCE SNAPSHOT
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $vol = Get-Volume -DriveLetter C -ErrorAction SilentlyContinue
+          $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+
+          $ramTotalGB = [math]::Round($cs.TotalPhysicalMemory / 1GB, 2)
+          $ramFreeGB = [math]::Round($os.FreePhysicalMemory / 1MB, 2)
+          $diskFreeGB = if ($vol) { [math]::Round($vol.SizeRemaining / 1GB, 2) } else { "n/a" }
+          $diskTotalGB = if ($vol) { [math]::Round($vol.Size / 1GB, 2) } else { "n/a" }
+          $rtp = if ($mp) { $mp.RealTimeProtectionEnabled } else { "n/a" }
+
+          Write-Host "Top processes by RAM:"
+          Get-Process |
+            Sort-Object WorkingSet64 -Descending |
+            Select-Object -First 12 Name,
+              @{N='RAM_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}},
+              @{N='CPU_s';E={[math]::Round($_.CPU,1)}} |
+            Format-Table -AutoSize
+
+          $runningServices = (Get-Service | Where-Object Status -eq "Running").Count
+
+          $summary = @(
+            "",
+            "## Performance snapshot",
+            "",
+            "| Metric | Value |",
+            "|---|---|",
+            "| OS | $($os.Caption) build $($os.BuildNumber) |",
+            "| vCPU | $($cs.NumberOfLogicalProcessors) |",
+            "| RAM | $ramFreeGB GB free / $ramTotalGB GB total |",
+            "| Disk C: | $diskFreeGB GB free / $diskTotalGB GB total |",
+            "| Defender real-time | $rtp |",
+            "| Running services | $runningServices |",
+            "| Tailscale IP | $env:TAILSCALE_IP |"
+          ) -join "`n"
+
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8
+
+      # ==========================================
+      # 15. CONNECTION SUMMARY
       # ==========================================
       - name: DISPLAY CONNECTION INFORMATION
         shell: pwsh
         run: |
-          @"
+          $chrome = @(
+            "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 
-          # Windows Remote Desktop
+          $edge = @(
+            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          ) | Where-Object { Test-Path $_ }
 
-          | Property | Value |
-          |---|---|
-          | Address | $env:TAILSCALE_IP |
-          | Port | 3389 |
-          | Security | NLA + TLS |
-          | Chrome | Installed |
-          | Edge / Firefox | Removed |
-          | Wallpaper | Anime |
-          | Tailscale | Connected |
+          $firefox = @(
+            "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
+            "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe"
+          ) | Where-Object { Test-Path $_ }
 
-          Credentials are displayed in the final Maintain Remote Desktop step.
+          $chromeStatus = if ($chrome) { "Installed" } else { "Missing" }
+          $edgeStatus = if ($edge) { "Still present" } else { "Removed" }
+          $firefoxStatus = if ($firefox) { "Still present" } else { "Removed" }
 
-          "@ | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          $cpuCount = (Get-CimInstance Win32_Processor | Select-Object -First 1).NumberOfLogicalProcessors
+          $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)
+
+          $summary = @(
+            "",
+            "## Windows Remote Desktop",
+            "",
+            "| Property | Value |",
+            "|---|---|",
+            "| Address | $env:TAILSCALE_IP |",
+            "| Port | 3389 (TCP + UDP) |",
+            "| Security | NLA + TLS |",
+            "| vCPU | $cpuCount |",
+            "| RAM | $ramGB GB |",
+            "| Chrome | $chromeStatus |",
+            "| Edge | $edgeStatus |",
+            "| Firefox | $firefoxStatus |",
+            "| Tailscale | Connected (unattended) |",
+            "| Debloat | Full removable Appx/service/task/policy debloat + hard verification |",
+            "",
+            "### Client tips",
+            "- Use mstsc with **Persistent bitmap caching** enabled.",
+            "- If lag: set Experience to **Low-speed broadband**, 16-bit color, lower resolution.",
+            "- Check **tailscale ping <client>**; direct is much better than relay/DERP.",
+            "- Public Windows runners: 4 vCPU/16 GB. Private Windows runners: 2 vCPU/8 GB. The measured value is above.",
+            "- This is a CI runner, not a low-latency RDP host; distance to the Azure region still matters.",
+            "- Debloat cannot fix network lag. If `tailscale ping` shows DERP, fix the network path first.",
+            "",
+            "Credentials are displayed in the final **MAINTAIN REMOTE DESKTOP** step."
+          ) -join "`n"
+
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8
 
       # ==========================================
-      # 15. MAINTAIN SESSION
+      # 16. MAINTAIN SESSION
       # ==========================================
       - name: MAINTAIN REMOTE DESKTOP
         shell: pwsh
@@ -625,6 +1252,16 @@ jobs:
           Write-Host "======================================"
 
           while ($true) {
-            Write-Host "[$(Get-Date)] Remote Desktop active."
+            $listener = Get-NetTCPConnection `
+              -LocalPort 3389 `
+              -State Listen `
+              -ErrorAction SilentlyContinue
+
+            if (-not $listener) {
+              Write-Warning "[$(Get-Date)] RDP listener missing; restarting TermService."
+              Restart-Service TermService -Force -ErrorAction SilentlyContinue
+            }
+
+            Write-Host "[$(Get-Date)] Remote desktop active. Tailscale: $env:TAILSCALE_IP"
             Start-Sleep -Seconds 300
           }
