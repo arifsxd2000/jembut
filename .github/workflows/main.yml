@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   windows-rdp:
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 360
 
     steps:
@@ -82,7 +82,7 @@ jobs:
             "| Startup items (baseline) | $startupCount |",
             "| RAM used (baseline) | $ramUsedGB GB |",
             "| Defender real-time (baseline) | $rtp |",
-            "| Workflow label | windows-2022 |"
+            "| Workflow label | windows-2025 |"
           ) -join "`n"
 
           $baseline = [pscustomobject]@{
@@ -173,7 +173,7 @@ jobs:
       # ==========================================
       # 04. APPX CLEANUP
       # ==========================================
-      # The GitHub windows-2022 image already disables Defender real-time,
+      # The GitHub windows-2025 image already disables Defender real-time,
       # Windows Update, DiagTrack, SysMain, dmwappushservice, gupdate/gupdatem,
       # and most telemetry scheduled tasks. Enforce that baseline idempotently
       # instead of assuming it, then add only what is actually still present.
@@ -181,7 +181,7 @@ jobs:
       - name: APPX CLEANUP (WINDOWS POWERSHELL 5.1)
         shell: powershell
         run: |
-          # PowerShell 7 cannot load the Appx module on Windows Server 2022.
+          # PowerShell 7 cannot load the Appx module on Windows Server.
           # Running this step in Windows PowerShell 5.1 fixes 0x80131539.
           $ErrorActionPreference = "Continue"
 
@@ -956,7 +956,7 @@ jobs:
             Write-Warning "Unexpected Tailscale MSI signer: $($signature.SignerCertificate.Subject)"
           }
 
-          # TS_WINUI=0 avoids the WinUI 3 / Windows App SDK stack on Server 2022.
+          # TS_WINUI=0 avoids the WinUI 3 / Windows App SDK stack on Windows Server.
           # TS_UNATTENDEDMODE=always keeps Tailscale connected without a logged-in user.
           $msiArgs = @(
             "/i", "`"$installerPath`"",
